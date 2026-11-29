@@ -3,6 +3,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/../src/AttendanceSqlStore.php';
 require_once __DIR__ . '/../src/AttendanceSqlOutbox.php';
 require_once __DIR__ . '/../src/AttendanceSqlProjection.php';
+require_once __DIR__ . '/../src/AttendanceImportReconciliation.php';
 require_once __DIR__ . '/../src/AiSqlJobQueue.php';
 
 function demand(bool $valid, string $message): void
@@ -107,3 +108,21 @@ try {
     }
 }
 echo "Idempotent SQL ledger projection and recovery after an interrupted acknowledgement passed.\n";
+
+$historical = ['day' => '2020-01-01', 'course' => 'Café', 'matric' => '123456', 'action' => 'checkin',
+    'name' => 'Historical fixture', 'fp' => null, 'ip' => ''];
+$seedHistorical = $endpoint->prepare("INSERT INTO bbas_attendance_events
+    (event_day,course,matric,action,name,fingerprint_hash,client_ip,source)
+    VALUES (?,?,?,?,?,?,?,'legacy_import')");
+$seedHistorical->execute(array_values($historical));
+$baselineCounts = ['matched' => 1, 'missing' => 0, 'conflicting' => 0, 'unexpected_legacy' => 0, 'colliding_source' => 0];
+demand(bbas_reconcile_legacy_attendance($endpoint, [$historical]) === $baselineCounts, 'Exact import did not reconcile');
+$colliding = array_replace($historical, ['course' => 'Cafe']);
+$conflicting = array_replace($historical, ['name' => 'Changed fixture']);
+$missing = array_replace($historical, ['matric' => '234567']);
+$extra = array_replace($historical, ['matric' => '345678']);
+$seedHistorical->execute(array_values($extra));
+demand(bbas_reconcile_legacy_attendance($endpoint, [$conflicting, $colliding, $missing]) === [
+    'matched' => 0, 'missing' => 1, 'conflicting' => 1, 'unexpected_legacy' => 1, 'colliding_source' => 1,
+], 'Reconciliation missed a content mismatch, missing row, extra row or SQL collation collision');
+echo "Read-only legacy import reconciliation, including collation conflicts, passed.\n";
