@@ -541,6 +541,7 @@ function admin_tracked_session_is_current(array $tracked, string $user, int $now
 {
   $lastActivity = (int)($tracked['last_activity'] ?? 0);
   return $user !== '' && ($tracked['user'] ?? null) === $user &&
+    (!isset($tracked['absolute_expires_at']) || (int)$tracked['absolute_expires_at'] > $now) &&
     $lastActivity > 0 && $lastActivity <= $now &&
     $now - $lastActivity <= admin_session_recovery_window_seconds();
 }
@@ -596,6 +597,9 @@ if (!function_exists('admin_register_session')) {
 
     if (isset($meta['role'])) {
       $entry['role'] = (string)$meta['role'];
+    }
+    if (isset($meta['absolute_expires_at'])) {
+      $entry['absolute_expires_at'] = (int)$meta['absolute_expires_at'];
     }
     if (array_key_exists('name', $meta)) {
       $entry['name'] = (string)$meta['name'];
