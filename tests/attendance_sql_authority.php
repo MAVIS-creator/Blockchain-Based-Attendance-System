@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/../src/AttendanceSqlStore.php';
 require_once __DIR__ . '/../src/AttendanceSqlOutbox.php';
+require_once __DIR__ . '/../src/AttendanceSqlProjection.php';
 require_once __DIR__ . '/../src/AiSqlJobQueue.php';
 
 function demand(bool $valid, string $message): void
@@ -78,3 +79,31 @@ $died = $endpoint->prepare("SELECT status FROM bbas_attendance_outbox WHERE even
 $died->execute([$initial['event_id']]);
 demand($died->fetchColumn() === 'dead', 'Exhausted job was not dead-lettered');
 echo "Outbox leases, stale-token rejection, retry, recovery and dead-letter checks passed.\n";
+
+$ledger = tempnam(sys_get_temp_dir(), 'bbas-projection-');
+demand($ledger !== false, 'Could not allocate projection fixture');
+try {
+    file_put_contents($ledger, '[]');
+    $legacy = attendance_chain_append_atomic($ledger, ['timestamp' => '2026-01-01 00:00:00'])['block'];
+    $retryJob = $endpoint->prepare("UPDATE bbas_attendance_outbox SET status='pending', attempts=0,
+        available_at=UTC_TIMESTAMP(6) WHERE event_id=?");
+    $retryJob->execute([$initial['event_id']]);
+    $lease = bbas_attendance_outbox_claim($endpoint);
+    demand($lease['event_id'] === $initial['event_id'], 'Could not prepare a projection retry');
+    bbas_project_sql_attendance($endpoint, $ledger, $lease['event_id']);
+    // Simulate process death after the atomic chain update and before SQL acknowledgement.
+    $projected = file_get_contents($ledger);
+    $expire->execute([$lease['event_id']]);
+    demand(bbas_project_next_sql_attendance($endpoint, $ledger) === 'projected', 'Reclaimed projection did not complete');
+    demand(file_get_contents($ledger) === $projected, 'Retry rewrote the committed chain');
+    $chain = json_decode($projected, true, flags: JSON_THROW_ON_ERROR);
+    demand(count($chain) === 2 && $chain[0] === $legacy && $chain[1]['prevHash'] === $legacy['hash']
+        && $chain[1]['sqlEventId'] === $lease['event_id'], 'Projection lost the legacy prefix, link or event identity');
+    demand(bbas_project_next_sql_attendance($endpoint, $ledger) === 'idle', 'Acknowledged projection remained claimable');
+} finally {
+    unlink($ledger);
+    if (is_file($ledger . '.lock')) {
+        unlink($ledger . '.lock');
+    }
+}
+echo "Idempotent SQL ledger projection and recovery after an interrupted acknowledgement passed.\n";
