@@ -4,6 +4,7 @@ require_once __DIR__ . '/../src/AttendanceSqlStore.php';
 require_once __DIR__ . '/../src/AttendanceSqlOutbox.php';
 require_once __DIR__ . '/../src/AttendanceSqlProjection.php';
 require_once __DIR__ . '/../src/AttendanceImportReconciliation.php';
+require_once __DIR__ . '/../src/AttendanceLegacyLedgerComparison.php';
 require_once __DIR__ . '/../src/AiSqlJobQueue.php';
 
 function demand(bool $valid, string $message): void
@@ -126,3 +127,43 @@ demand(bbas_reconcile_legacy_attendance($endpoint, [$conflicting, $colliding, $m
     'matched' => 0, 'missing' => 1, 'conflicting' => 1, 'unexpected_legacy' => 1, 'colliding_source' => 1,
 ], 'Reconciliation missed a content mismatch, missing row, extra row or SQL collation collision');
 echo "Read-only legacy import reconciliation, including collation conflicts, passed.\n";
+
+$snapshot = tempnam(sys_get_temp_dir(), 'bbas-legacy-');
+demand($snapshot !== false && unlink($snapshot) && mkdir($snapshot), 'Could not allocate legacy snapshot fixture');
+$logPath = $snapshot . '/2020-01-02.log';
+$chainPath = $snapshot . '/chain.json';
+try {
+    file_put_contents($logPath, "Ledger Fixture | 123456 | checkin | fingerprint | 127.0.0.1 | 2020-01-02 00:30:00 | Client | Ledger\n");
+    attendance_chain_append_atomic($chainPath, [
+        'timestamp' => '2020-01-02T00:30:00+01:00', 'name' => 'Ledger Fixture', 'matric' => '123456',
+        'action' => 'checkin', 'course' => 'Ledger', 'ip' => '127.0.0.1', 'fingerprint' => 'fingerprint',
+    ]);
+    $runImporter = static function (array $args): array {
+        $process = proc_open([PHP_BINARY, __DIR__ . '/../tools/import_attendance_mysql.php', ...$args],
+            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        return [proc_close($process), $output];
+    };
+    $compareArgs = ['--compare-ledger', '--source', $snapshot, '--ledger', $chainPath];
+    [$status, $output] = $runImporter($compareArgs);
+    demand($status === 0 && json_decode($output, true, flags: JSON_THROW_ON_ERROR)['matched'] === 1,
+        'Matching ledger snapshot did not reconcile');
+    $chain = json_decode(file_get_contents($chainPath), true, flags: JSON_THROW_ON_ERROR);
+    $chain[0]['name'] = 'Tampered';
+    file_put_contents($chainPath, json_encode($chain, JSON_THROW_ON_ERROR));
+    [$status, $output] = $runImporter($compareArgs);
+    demand($status === 5 && json_decode($output, true, flags: JSON_THROW_ON_ERROR)['invalid_blocks'] === 1,
+        'Tampered chain was accepted');
+    [$status] = $runImporter(['--apply', '--source', $snapshot]);
+    demand($status === 0, 'Fixture import failed');
+    $time = $endpoint->query("SELECT created_at FROM bbas_attendance_events WHERE course='Ledger'")->fetchColumn();
+    demand($time === '2020-01-01 23:30:00.000000', 'Import did not preserve the Lagos timestamp as UTC');
+} finally {
+    unlink($logPath);
+    unlink($chainPath);
+    unlink($chainPath . '.lock');
+    rmdir($snapshot);
+}
+echo "Legacy log and ledger comparison, hash corruption detection, and UTC timestamp preservation passed.\n";
