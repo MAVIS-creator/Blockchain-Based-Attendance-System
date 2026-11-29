@@ -8,8 +8,9 @@ function bbas_reconcile_legacy_attendance(PDO $db, array $rows): array
     $db->exec('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
     try {
         $counts = ['matched' => 0, 'missing' => 0, 'conflicting' => 0, 'unexpected_legacy' => 0, 'colliding_source' => 0];
-        $find = $db->prepare('SELECT id, course, name, fingerprint_hash, client_ip, source
-            FROM bbas_attendance_events WHERE event_day=? AND course=? AND matric=? AND action=?');
+        $find = $db->prepare("SELECT id, course, name, fingerprint_hash, client_ip, source,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+            FROM bbas_attendance_events WHERE event_day=? AND course=? AND matric=? AND action=?");
         // SQL compares the course under the table's case/accent-insensitive collation.
         $courseKey = $db->prepare('SELECT HEX(WEIGHT_STRING(RTRIM(CONVERT(? USING utf8mb4)) COLLATE utf8mb4_unicode_ci))');
         $seen = [];
@@ -33,7 +34,8 @@ function bbas_reconcile_legacy_attendance(PDO $db, array $rows): array
                 $seenLegacy[$target['id']] = true;
             }
             if ($imported && $target['course'] === $row['course'] && $target['name'] === $row['name'] &&
-                $target['fingerprint_hash'] === $row['fp'] && $target['client_ip'] === $row['ip']) {
+                $target['fingerprint_hash'] === $row['fp'] && $target['client_ip'] === $row['ip'] &&
+                (!isset($row['created_at']) || $target['created_at'] === $row['created_at'])) {
                 $counts['matched']++;
             } else {
                 $counts['conflicting']++;
