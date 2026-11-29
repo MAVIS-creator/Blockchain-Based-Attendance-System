@@ -1,5 +1,6 @@
 """Rehearse the legacy BBAS HTTP submission path on localhost with disposable data."""
 import argparse
+import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ import shutil
 import signal
 import socket
 import subprocess
+from threading import Event, Thread
 from secrets import token_hex
 import time
 from urllib.parse import urlencode
@@ -79,7 +81,7 @@ def server(source, storage, php, workers):
                 time.sleep(0.1)
             else:
                 raise RuntimeError("PHP rehearsal server did not become ready")
-            yield port
+            yield port, proc.pid
         finally:
             if proc.poll() is None:
                 if os.name == "posix":
@@ -101,19 +103,62 @@ def submit(port, value):
     started = time.monotonic()
     try:
         code, payload = call(port, "/submit.php", value)
-        if code == 200 and payload.get("ok") is True:
-            result = "accepted"
-        elif payload.get("code") or payload.get("error"):
-            result = payload.get("code") or payload["error"]
-        elif code == 200 and "has already submitted" in str(payload.get("message")):
-            result = "DUPLICATE"
-        elif code == 200 and "without checking in first" in str(payload.get("message")):
-            result = "NO_CHECKIN"
-        else:
-            result = f"HTTP_{code}"
+        result = classify(code, payload)
     except (OSError, ValueError, http.client.HTTPException) as error:
         result = type(error).__name__
     return result, (time.monotonic() - started) * 1000
+
+
+def classify(code, payload):
+    if code == 200 and payload.get("ok") is True:
+        return "accepted"
+    if payload.get("code") or payload.get("error"):
+        return payload.get("code") or payload["error"]
+    if code == 200 and "has already submitted" in str(payload.get("message")):
+        return "DUPLICATE"
+    if code == 200 and "without checking in first" in str(payload.get("message")):
+        return "NO_CHECKIN"
+    return f"HTTP_{code}"
+
+
+async def simultaneous_phase(port, action, count):
+    # All clients prepare their payloads before the gate releases TCP attempts.
+    ready = asyncio.Queue()
+    gate = asyncio.Event()
+
+    async def client(number):
+        body = urlencode(identity(number, action)).encode("ascii")
+        request = (
+            "POST /submit.php HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n"
+            f"User-Agent: SmartAttendance-Rehearsal/1.0\r\nX-Forwarded-For: {SHARED_IP}\r\n"
+            f"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii") + body
+        ready.put_nowait(None)
+        await gate.wait()
+        started = time.monotonic()
+        writer = None
+        try:
+            async with asyncio.timeout(60):
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write(request)
+                await writer.drain()
+                headers, _, payload = (await reader.read()).partition(b"\r\n\r\n")
+                code = int(headers.split(b" ", 2)[1])
+                outcome = classify(code, json.loads(payload))
+        except (OSError, ValueError, IndexError) as error:
+            outcome = type(error).__name__
+        finally:
+            if writer is not None:
+                writer.close()
+        return outcome, (time.monotonic() - started) * 1000
+
+    tasks = [asyncio.create_task(client(number)) for number in range(count)]
+    for _ in tasks:
+        await ready.get()
+    started = time.monotonic()
+    gate.set()
+    results = await asyncio.gather(*tasks)
+    return summarize(action, results, time.monotonic() - started) | {"simultaneous_clients": count}
 
 
 def summarize(phase, results, elapsed):
@@ -125,14 +170,59 @@ def summarize(phase, results, elapsed):
         "p95_ms": round(times[math.ceil(len(times) * .95) - 1], 1),
         "p99_ms": round(times[math.ceil(len(times) * .99) - 1], 1),
         "requests_per_second": round(len(times) / elapsed, 2),
+        "error_rate": round((len(times) - counts.get("accepted", 0)) / len(times), 4),
     }
 
 
 def phase(port, action, count, concurrency):
+    if concurrency is None:
+        return asyncio.run(simultaneous_phase(port, action, count))
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         results = list(executor.map(lambda n: submit(port, identity(n, action)), range(count)))
     return summarize(action, results, time.monotonic()-started)
+
+
+def measured_phase(port, process_group, action, count, concurrency):
+    if not Path("/proc/self/stat").is_file():
+        return phase(port, action, count, concurrency) | {"php_process_metrics": None}
+
+    stop = Event()
+    cpu_ticks = {}
+    peak_rss = 0
+    page_size = os.sysconf("SC_PAGE_SIZE")
+
+    def sample():
+        nonlocal peak_rss
+        rss = 0
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                fields = stat.read_text().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            if int(fields[2]) == process_group:
+                cpu_ticks[stat.parent.name] = int(fields[11]) + int(fields[12])
+                rss += int(fields[21]) * page_size
+        peak_rss = max(peak_rss, rss)
+
+    def poll():
+        while not stop.wait(.1):
+            sample()
+
+    sample()
+    baseline = sum(cpu_ticks.values())
+    sampler = Thread(target=poll)
+    sampler.start()
+    try:
+        evidence = phase(port, action, count, concurrency)
+    finally:
+        stop.set()
+        sampler.join()
+    sample()
+    return evidence | {"php_process_metrics": {
+        "cpu_seconds": round((sum(cpu_ticks.values()) - baseline) / os.sysconf("SC_CLK_TCK"), 3),
+        "peak_sum_rss_bytes": peak_rss,
+    }}
 
 
 def persisted(storage):
@@ -166,17 +256,17 @@ def run(source, storage, php, workers, concurrency, count):
     (storage / "admin" / "settings.json").write_text('{"require_fingerprint_match":true}', encoding="utf-8")
     (storage / "admin" / "courses" / "active_course.json").write_text(json.dumps({"course": COURSE}), encoding="utf-8")
     configure(storage, "checkin")
-    with server(source, storage, php, workers) as port:
-        checkin = phase(port, "checkin", count, concurrency)
+    with server(source, storage, php, workers) as (port, process_group):
+        checkin = measured_phase(port, process_group, "checkin", count, concurrency)
         duplicate, _ = submit(port, identity(0, "checkin"))
     checkin_disk, checkin_chain, checkin_queue, checkin_valid = persisted(storage)
     configure(storage, "checkout")
     if count >= 450:
         # Allow a real classroom interval for the default shared-IP burst window.
         time.sleep(11)
-    with server(source, storage, php, workers) as port:
+    with server(source, storage, php, workers) as (port, process_group):
         prerequisites, _ = submit(port, identity(count + 1, "checkout"))
-        checkout = phase(port, "checkout", count, concurrency)
+        checkout = measured_phase(port, process_group, "checkout", count, concurrency)
     log, chain, queue, chain_valid = persisted(storage)
     expected = Counter((identity(n, action)["matric"], action)
                        for action in ("checkin", "checkout") for n in range(count))
@@ -186,6 +276,8 @@ def run(source, storage, php, workers, concurrency, count):
         "duplicate_checkin": duplicate, "checkout_without_checkin": prerequisites,
         "stored_log_entries": sum(log.values()), "stored_chain_entries": sum(chain.values()),
         "queued_jobs": sum(queue.values()),
+        "missing_durable_submissions": sum((expected - log).values()),
+        "unexpected_durable_submissions": sum((log - expected).values()),
         "checkin_survived_restart": checkin_valid and checkin_disk == checkin_chain == checkin_queue == expected_checkin,
         "exact_log_chain_and_queue_records": chain_valid and log == chain == queue == expected,
     }
@@ -205,6 +297,7 @@ def main():
     parser.add_argument("--counts", nargs="+", type=int, default=[50, 150, 300, 500, 800])
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--concurrency", type=int, default=32)
+    parser.add_argument("--simultaneous", action="store_true", help="Release every client in each tier together (Python 3.11+)")
     args = parser.parse_args()
     source, scratch = args.source.resolve(), args.scratch_root.resolve()
     if not (source / "submit.php").is_file() or any((source / name).exists() for name in (".env", ".env.local")):
@@ -221,7 +314,7 @@ def main():
         location = scratch / ("bbas-classroom-" + token_hex(8))
         location.mkdir()
         try:
-            result = run(source, location, php, args.workers, args.concurrency, count)
+            result = run(source, location, php, args.workers, None if args.simultaneous else args.concurrency, count)
             print(json.dumps(result), flush=True)
             passed &= result["passed"]
         finally:
