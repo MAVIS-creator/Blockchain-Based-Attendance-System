@@ -8,7 +8,7 @@ declare(strict_types=1);
  * rename, so concurrent PHP-FPM workers cannot overwrite other blocks.
  * The old chain is preserved if encoding or writing fails.
  */
-function attendance_chain_append_atomic(string $path, array $block): array
+function attendance_chain_append_atomic(string $path, array $block, ?string $projectionId = null): array
 {
     $dir = dirname($path);
     if (!is_dir($dir) && !mkdir($dir, 0770, true) && !is_dir($dir)) {
@@ -36,6 +36,33 @@ function attendance_chain_append_atomic(string $path, array $block): array
                 throw new RuntimeException('attendance_chain_invalid_json');
             }
             $chain = $decoded;
+        }
+        if ($projectionId !== null) {
+            $block['sqlEventId'] = $projectionId;
+            $existing = null;
+            foreach ($chain as $record) {
+                if (($record['sqlEventId'] ?? null) !== $projectionId) {
+                    continue;
+                }
+                $payload = $record;
+                unset($payload['hash'], $payload['prevHash']);
+                ksort($payload);
+                ksort($block);
+                if ($existing !== null || $payload !== $block) {
+                    throw new RuntimeException('attendance_chain_projection_conflict');
+                }
+                $previousHash = $record['prevHash'] ?? null;
+                $payload['prevHash'] = $previousHash;
+                ksort($payload);
+                $expectedHash = hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES) . $previousHash);
+                if (($record['hash'] ?? null) !== $expectedHash) {
+                    throw new RuntimeException('attendance_chain_projection_invalid_hash');
+                }
+                $existing = $record;
+            }
+            if ($existing !== null) {
+                return ['count' => count($chain), 'block' => $existing];
+            }
         }
         $last = empty($chain) ? null : $chain[count($chain) - 1];
         if ($last !== null && (!is_array($last) || !isset($last['hash']) || !is_string($last['hash']))) {
