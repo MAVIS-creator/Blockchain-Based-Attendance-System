@@ -603,6 +603,50 @@ if (!empty($settings['require_fingerprint_match'])) {
 }
 request_timing_note('fingerprint_link_plan', $shouldLinkFingerprintOnSuccess ? 'defer_until_success' : 'already_linked_or_mismatch_checked');
 
+// -----------------------
+// Authoritative attendance commit.
+// SQL decides whether the record exists. The legacy daily log, index and chain
+// below are a compatibility projection and never accept what SQL rejected.
+// -----------------------
+require_once __DIR__ . '/src/AttendanceAuthority.php';
+if (bbas_attendance_sql_configured()) {
+    $sqlSpan = microtime(true);
+    try {
+        $sqlResult = bbas_attendance_authority_write([
+            'day' => $today,
+            'course' => $course,
+            'matric' => $matric,
+            'action' => $action,
+            'name' => $name,
+            'fingerprint_hash' => $hashedFingerprint,
+            'ip' => $ip,
+            'device' => $deviceId,
+            'token' => $clientToken,
+        ]);
+        request_timing_span('attendance_sql_authority', $sqlSpan, ['replayed' => !empty($sqlResult['replayed']) ? 1 : 0]);
+    } catch (DomainException $e) {
+        switch ($e->getMessage()) {
+            case 'DUPLICATE_ATTENDANCE':
+                fail('DUPLICATE_ATTENDANCE', "This Matric Number has already submitted $action for {$course} today.");
+                break;
+            case 'DUPLICATE_DEVICE':
+                fail('DEVICE_MISMATCH', "This device has already submitted $action for {$course} today.");
+                break;
+            case 'NO_CHECKIN':
+                fail('NO_CHECKIN', "You cannot check out for {$course} without checking in first.");
+                break;
+            case 'IDEMPOTENCY_KEY_CONFLICT':
+                fail('IDEMPOTENCY_CONFLICT', 'This submission conflicts with an earlier attempt. Please reload the attendance page and try again.');
+                break;
+            default:
+                fail('ATTENDANCE_REJECTED', 'Your attendance could not be accepted. Please contact support.');
+        }
+    } catch (Throwable $e) {
+        error_log('Attendance SQL authority unavailable: ' . $e->getMessage());
+        fail('ATTENDANCE_STORE_UNAVAILABLE', 'Attendance storage is unavailable right now. Please retry in a moment.');
+    }
+}
+
 // ✅ Prepare log file paths
 $logDir = app_storage_file('logs');
 if (!is_dir($logDir)) {
